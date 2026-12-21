@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>World Map Search</title>
+  <meta name="description" content="Offline-capable world map with local country, city and district search.">
+  <link rel="stylesheet" href="vendor/leaflet.css">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header id="bar">
+    <button id="menu" class="icon-btn" aria-label="Toggle theme" title="Toggle theme">◐</button>
+    <div id="search-wrap">
+      <input id="q" type="search" placeholder="Search a country, city or district" autocomplete="off"
+             aria-label="Search places" aria-controls="suggestions" aria-expanded="false">
+      <div id="suggestions" role="listbox" aria-label="Search suggestions" hidden></div>
+    </div>
+    <button id="go" class="text-btn">Search</button>
+    <button id="clear" class="icon-btn" aria-label="Clear search and reset map" title="Clear">✕</button>
+    <button id="locate" class="icon-btn" aria-label="Locate me" title="Locate me">◎</button>
+  </header>
+  <div id="status" role="status" aria-live="polite"></div>
+  <main id="map" aria-label="World map"></main>
+  <noscript>This map requires JavaScript.</noscript>
+  <script src="vendor/leaflet.js"></script>
+  <script src="vendor/minisearch.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

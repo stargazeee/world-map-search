@@ -1,0 +1,342 @@
+/* global L, MiniSearch */
+(() => {
+  'use strict';
+
+  const $ = (sel) => document.querySelector(sel);
+  const input = $('#q');
+  const list = $('#suggestions');
+  const status = $('#status');
+  const TYPE_ICON = { country: '🌐', city: '📍', admin1: '🏛️', admin2: '🗺️' };
+  const TYPE_NAME = { country: 'Country', city: 'City', admin1: 'State / Province', admin2: 'District' };
+  const TYPE_PRIORITY = { country: 0, city: 1, admin1: 2, admin2: 3 };
+  const TYPE_ZOOM = { country: 5, city: 12, admin1: 7, admin2: 9 };
+
+  const state = {
+    places: new Map(),
+    index: null,
+    ready: false,
+    active: -1,
+    options: [],
+    marker: null,
+    boundary: null,
+    highlight: null,
+    theme: localStorage.getItem('wms-theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
+  };
+
+  function setStatus(message) {
+    status.textContent = message || '';
+  }
+
+  // ---- map ----------------------------------------------------------------
+  const map = L.map('map', { worldCopyJump: true }).setView([20, 0], 2);
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+    maxZoom: 19
+  }).addTo(map);
+
+  function applyTheme(theme) {
+    state.theme = theme;
+    document.body.classList.toggle('dark', theme === 'dark');
+    localStorage.setItem('wms-theme', theme);
+  }
+  applyTheme(state.theme);
+  $('#menu').addEventListener('click', () => applyTheme(state.theme === 'dark' ? 'light' : 'dark'));
+
+  function clearHighlight() {
+    if (state.boundary) map.removeLayer(state.boundary);
+    if (state.highlight) map.removeLayer(state.highlight);
+    state.boundary = null;
+    state.highlight = null;
+  }
+
+  function drawBoundary(place) {
+    clearHighlight();
+    if (!place.boundary) return;
+    const file = `data/processed/boundaries/${encodeURIComponent(place.boundary)}.geojson`;
+    fetch(file)
+      .then((r) => { if (!r.ok) throw new Error('no boundary'); return r.json(); })
+      .then((geojson) => {
+        const layer = L.geoJSON(geojson, {
+          style: { color: '#1668c8', weight: 2, fillOpacity: 0.08 },
+          filter: (feature) => {
+            if (!place.admin2) return true;
+            return (feature.properties.name || '') === place.admin2;
+          },
+          onEachFeature: (feature, layerRef) => {
+            layerRef.bindTooltip(feature.properties.name || '', { sticky: true });
+          }
+        }).addTo(map);
+        // Keep the most specific geometry visible above other features.
+        layer.bringToBack();
+        state.boundary = layer;
+      })
+      .catch(() => { /* boundaries are optional for places without a file */ });
+  }
+
+  function popupHtml(place) {
+    const bits = [place.admin2, place.admin1, place.country].filter(Boolean);
+    const population = place.population ? ` · ${Number(place.population).toLocaleString()} people` : '';
+    return `<div class="place-popup">
+      <b>${place.flag || ''} ${escapeHtml(place.name)}</b><br>
+      <span class="meta">${TYPE_NAME[place.type]}${population}<br>
+      ${escapeHtml(bits.join(', '))}<br>
+      ${Number(place.lat).toFixed(5)}, ${Number(place.lon).toFixed(5)}</span>
+    </div>`;
+  }
+
+  function selectPlace(place, updateHash = true) {
+    if (!place) return;
+    if (state.marker) map.removeLayer(state.marker);
+    state.marker = L.marker([place.lat, place.lon]).addTo(map).bindPopup(popupHtml(place), { maxWidth: 320 });
+
+    const target = place.bbox || [place.lat, place.lon];
+    if (place.bbox) {
+      map.flyToBounds(target, { maxZoom: TYPE_ZOOM[place.type] || 10, padding: [40, 40], duration: 1 });
+    } else {
+      map.flyTo([place.lat, place.lon], TYPE_ZOOM[place.type] || 10, { duration: 1 });
+    }
+    // Open immediately as well as on moveend; some browsers suppress moveend
+    // when the destination is already in view.
+    state.marker.openPopup();
+    map.once('moveend', () => state.marker.openPopup());
+    drawBoundary(place);
+    setStatus(`${TYPE_NAME[place.type]}: ${place.name}`);
+    input.value = place.name;
+    hideSuggestions();
+    if (updateHash) history.replaceState(null, '', `#q=${encodeURIComponent(place.name)}`);
+  }
+
+  function escapeHtml(text) {
+    return String(text).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  // ---- search -------------------------------------------------------------
+  const searchOptions = {
+    fields: ['name', 'ascii_name', 'alt_names', 'hierarchy'],
+    idField: 'id',
+    tokenize: (text) => text.toLowerCase().split(/[^\w]+/).filter((term) => term.length >= 2),
+    processTerm: (term) => term.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase(),
+    searchOptions: {
+      boostDocument: () => 1, // required by MiniSearch 7 deserialisation
+      boost: { name: 5, ascii_name: 4, alt_names: 2, hierarchy: 1 },
+      prefix: true,
+      fuzzy: 0.2,
+      combineWith: 'and'
+    }
+  };
+
+  function hierarchy(p) {
+    return [p.country, p.admin1, p.admin2].filter(Boolean).join(', ');
+  }
+
+  function rankResults(query, results) {
+    const needle = query.trim().toLowerCase();
+    const foldedNeedle = needle.normalize('NFKD').replace(/[\u0300-\u036f]/g, '');
+    return results
+      .map((result) => {
+        const place = state.places.get(result.id);
+        if (!place) return null;
+        const name = String(place.name).toLowerCase();
+        const exact = name === needle || name === foldedNeedle;
+        const starts = name.startsWith(needle) || name.startsWith(foldedNeedle);
+        return {
+          place,
+          score: result.score + (exact ? 1e7 : starts ? 1e5 : 0)
+            - TYPE_PRIORITY[place.type] * 5000
+            + Math.log10(1 + (place.population || 0)) * 20
+        };
+      })
+      .filter(Boolean)
+      .sort((a, b) => b.score - a.score);
+  }
+
+  function search(query, limit = 8) {
+    if (!state.index || !query.trim()) return [];
+    const results = state.index.search(query, searchOptions.searchOptions);
+    const ranked = rankResults(query, results);
+    const seen = new Set();
+    const out = [];
+    for (const item of ranked) {
+      const key = `${item.place.name}|${item.place.type}|${item.place.country}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(item);
+      if (out.length >= limit) break;
+    }
+    return out;
+  }
+
+  function renderSuggestions(items) {
+    list.innerHTML = '';
+    state.options = items;
+    state.active = -1;
+    if (!items.length) {
+      const div = document.createElement('div');
+      div.className = 'no-results';
+      div.textContent = 'No matching places found';
+      list.appendChild(div);
+    } else {
+      items.forEach((item, index) => {
+        const div = document.createElement('div');
+        div.className = 'suggestion';
+        div.id = `suggestion-${index}`;
+        div.setAttribute('role', 'option');
+        div.setAttribute('aria-selected', 'false');
+        div.innerHTML = `<span class="icon">${TYPE_ICON[item.place.type] || '•'}</span>
+          <span class="line"><span class="name">${escapeHtml(item.place.name)}</span><br>
+          <span class="context">${escapeHtml(hierarchy(item.place))}</span></span>
+          ${item.place.population ? `<span class="pop">${TYPE_NAME[item.place.type]}</span>` : ''}`;
+        div.addEventListener('mousedown', (event) => {
+          event.preventDefault();
+          selectPlace(item.place);
+        });
+        list.appendChild(div);
+      });
+    }
+    list.hidden = false;
+    input.setAttribute('aria-expanded', 'true');
+  }
+
+  function hideSuggestions() {
+    list.hidden = true;
+    list.innerHTML = '';
+    input.setAttribute('aria-expanded', 'false');
+    state.options = [];
+    state.active = -1;
+  }
+
+  function setActive(index) {
+    const nodes = [...list.querySelectorAll('.suggestion')];
+    if (!nodes.length) return;
+    state.active = (index + nodes.length) % nodes.length;
+    nodes.forEach((node, i) => {
+      const active = i === state.active;
+      node.classList.toggle('active', active);
+      node.setAttribute('aria-selected', String(active));
+    });
+    nodes[state.active].scrollIntoView({ block: 'nearest' });
+    input.setAttribute('aria-activedescendant', `suggestion-${state.active}`);
+  }
+
+  let debounceTimer;
+  function onInput() {
+    clearTimeout(debounceTimer);
+    if (!state.ready) return;
+    const query = input.value.trim();
+    if (!query) { hideSuggestions(); return; }
+    debounceTimer = setTimeout(() => renderSuggestions(search(query)), 180);
+  }
+
+  input.addEventListener('input', onInput);
+  input.addEventListener('focus', () => { if (input.value.trim() && state.ready) renderSuggestions(search(input.value.trim())); });
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'ArrowDown') { event.preventDefault(); setActive(state.active + 1); }
+    else if (event.key === 'ArrowUp') { event.preventDefault(); setActive(state.active - 1); }
+    else if (event.key === 'Enter') {
+      event.preventDefault();
+      if (state.active >= 0 && state.options[state.active]) selectPlace(state.options[state.active].place);
+      else {
+        const best = search(input.value.trim(), 1)[0];
+        if (best) selectPlace(best.place);
+        else setStatus('No matching places found');
+      }
+    } else if (event.key === 'Escape') { hideSuggestions(); }
+  });
+
+  document.addEventListener('click', (event) => {
+    if (!event.target.closest('#search-wrap')) hideSuggestions();
+  });
+
+  $('#go').addEventListener('click', () => {
+    const best = search(input.value.trim(), 1)[0];
+    if (best) selectPlace(best.place);
+    else setStatus(input.value.trim() ? 'No matching places found' : 'Type a place name first');
+  });
+
+  $('#clear').addEventListener('click', () => {
+    input.value = '';
+    hideSuggestions();
+    if (state.marker) map.removeLayer(state.marker);
+    state.marker = null;
+    clearHighlight();
+    map.setView([20, 0], 2);
+    history.replaceState(null, '', location.pathname);
+    setStatus('Map reset');
+  });
+
+  $('#locate').addEventListener('click', () => {
+    if (!navigator.geolocation) { setStatus('Geolocation is not available in this browser'); return; }
+    setStatus('Locating…');
+    navigator.geolocation.getCurrentPosition(
+      ({ coords }) => {
+        const lat = coords.latitude, lon = coords.longitude;
+        if (state.marker) map.removeLayer(state.marker);
+        clearHighlight();
+        state.marker = L.marker([lat, lon]).addTo(map)
+          .bindPopup(`<b>You are here</b><br>${lat.toFixed(5)}, ${lon.toFixed(5)}`).openPopup();
+        map.flyTo([lat, lon], 11, { duration: 1 });
+        setStatus('Located you');
+      },
+      () => setStatus('Location permission denied or unavailable'),
+      { enableHighAccuracy: false, timeout: 8000 }
+    );
+  });
+
+  // ---- reverse lookup (nearest indexed place) -----------------------------
+  let nearestTimer;
+  map.on('click', (event) => {
+    clearTimeout(nearestTimer);
+    if (!state.ready) return;
+    const { lat, lng } = event.latlng;
+    nearestTimer = setTimeout(() => {
+      let best = null;
+      let bestDistance = Infinity;
+      for (const place of state.places.values()) {
+        const dLat = place.lat - lat;
+        const dLon = (place.lon - lng) * Math.cos(lat * Math.PI / 180);
+        const distance = dLat * dLat + dLon * dLon;
+        if (distance < bestDistance) { bestDistance = distance; best = place; }
+      }
+      if (best) setStatus(`Nearest: ${best.name} (${TYPE_NAME[best.type]}, ${hierarchy(best)})`);
+    }, 60);
+  });
+
+  // ---- load data and restore hash -----------------------------------------
+  function restoreFromHash() {
+    const match = location.hash.match(/q=([^&]+)/);
+    if (!match) return;
+    const query = decodeURIComponent(match[1]);
+    input.value = query;
+    const best = search(query, 1)[0];
+    if (best) {
+      selectPlace(best.place, false);
+      setStatus(`Restored: ${best.place.name}`);
+    } else {
+      setStatus(`No saved place found for “${query}”`);
+    }
+  }
+
+  async function loadData() {
+    setStatus('Loading local search data…');
+    try {
+      const [placesResponse, indexResponse] = await Promise.all([
+        fetch('data/processed/places.json'),
+        fetch('data/processed/search-index.json')
+      ]);
+      if (!placesResponse.ok || !indexResponse.ok) throw new Error('data files missing — run python scripts/build_data.py');
+      const places = await placesResponse.json();
+      const indexJson = await indexResponse.json();
+      for (const place of places) state.places.set(place.id, place);
+      state.index = MiniSearch.loadJSON(JSON.stringify(indexJson), searchOptions);
+      state.ready = true;
+      setStatus(`Ready — ${places.length.toLocaleString()} places loaded`);
+      restoreFromHash();
+      setTimeout(() => setStatus(''), 2600);
+    } catch (error) {
+      setStatus(`Error: ${error.message}`);
+    }
+  }
+
+  window.addEventListener('hashchange', restoreFromHash);
+  loadData();
+})();
