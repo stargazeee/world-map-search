@@ -18,22 +18,39 @@ def main() -> int:
         page.goto(BASE, wait_until="domcontentloaded")
         page.wait_for_function("() => document.querySelector('#status').textContent.includes('Ready')", timeout=30000)
 
-        # Map is locked to a single world copy.
-        map_options = page.evaluate("""() => ({
-          worldCopyJump: worldMapSearch.map.options.worldCopyJump,
-          minZoom: worldMapSearch.map.getMinZoom(),
-          zoom: worldMapSearch.map.getZoom(),
-          maxBounds: worldMapSearch.map.options.maxBounds
-        })""")
+        # Map is locked to a single world copy and zoomed out far enough that
+        # the whole world fits in the viewport.
+        map_options = page.evaluate("""() => {
+          const map = worldMapSearch.map;
+          const world = L.latLngBounds([-85, -180], [85, 180]);
+          return {
+            worldCopyJump: map.options.worldCopyJump,
+            minZoom: map.getMinZoom(),
+            zoom: map.getZoom(),
+            center: map.getCenter(),
+            wholeWorldVisible: map.getBounds().contains(world),
+            maxBounds: map.options.maxBounds
+          };
+        }""")
         assert map_options["worldCopyJump"] is False, map_options
         assert map_options["zoom"] >= map_options["minZoom"], map_options
+        assert map_options["wholeWorldVisible"] is True, map_options
+        assert abs(map_options["center"]["lat"]) < 1 and abs(map_options["center"]["lng"]) < 1, map_options
         assert map_options["maxBounds"] is not None, map_options
+        print(f"world view: zoom {map_options['zoom']} (min {map_options['minZoom']}), "
+              f"center {map_options['center']['lat']:.1f},{map_options['center']['lng']:.1f}, "
+              f"whole world visible: {map_options['wholeWorldVisible']}")
 
-        label_count = page.locator(".country-label").count()
+        # Country labels are opt-in; capitals remain visible by default.
+        default_label_count = page.locator(".country-label").count()
         capital_count = page.locator(".capital-marker").count()
-        print(f"country labels: {label_count}, capital markers: {capital_count}")
-        assert label_count >= 200, label_count
+        assert default_label_count == 0, default_label_count
         assert capital_count >= 200, capital_count
+        page.evaluate("() => worldMapSearch.map.addLayer(worldMapSearch.state.countryLabels)")
+        label_count = page.locator(".country-label").count()
+        print(f"country labels (toggled on): {label_count}, capital markers: {capital_count}")
+        assert label_count >= 200, label_count
+        page.evaluate("() => worldMapSearch.map.removeLayer(worldMapSearch.state.countryLabels)")
 
         page.fill("#q", "Tirupati")
         page.wait_for_function("() => !document.querySelector('#suggestions').hidden && document.querySelectorAll('.suggestion').length > 0", timeout=10000)

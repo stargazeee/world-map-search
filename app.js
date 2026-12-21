@@ -31,34 +31,45 @@
   }
 
   // ---- map ----------------------------------------------------------------
-  // Keep exactly one world copy. The minimum zoom makes one world wide enough
-  // to cover the viewport, so noWrap does not leave blank gutters.
-  function worldMinZoom() {
+  // Keep exactly one world copy. The minimum zoom is the largest quarter-step
+  // at which the whole world still fits inside the viewport (letterboxed on the
+  // long axis), so zooming out always shows the entire map.
+  function worldFitZoom() {
     const element = document.getElementById('map');
     const width = element.clientWidth || window.innerWidth;
     const height = element.clientHeight || window.innerHeight - 52;
-    return Math.max(2, Math.ceil(Math.log2(Math.max(width, height) / 256)));
+    const exact = Math.log2(Math.min(width, height) / 256);
+    return Math.max(0, Math.floor(exact * 4) / 4);
   }
-  const initialZoom = worldMinZoom();
   const map = L.map('map', {
-    minZoom: initialZoom,
+    minZoom: 0,
     maxZoom: 19,
+    zoomSnap: 0.25,
+    zoomDelta: 0.25,
     worldCopyJump: false,
     maxBounds: [[-85, -180], [85, 180]],
     maxBoundsViscosity: 1.0
-  }).setView([20, 0], initialZoom);
+  });
   L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
     attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
     maxZoom: 19,
     noWrap: true
   }).addTo(map);
+
+  function resetWorldView() {
+    const zoom = worldFitZoom();
+    map.setMinZoom(zoom);
+    map.setView([0, 0], zoom, { animate: false });
+  }
+  resetWorldView();
   map.on('resize', () => {
-    const minZoom = worldMinZoom();
+    const minZoom = worldFitZoom();
     map.setMinZoom(minZoom);
-    if (map.getZoom() < minZoom) map.setZoom(minZoom);
+    if (map.getZoom() < minZoom) map.setView([0, 0], minZoom, { animate: false });
   });
 
-  state.countryLabels = L.layerGroup().addTo(map);
+  // Country names are available in the layer control but hidden by default.
+  state.countryLabels = L.layerGroup();
   state.capitals = L.layerGroup().addTo(map);
   L.control.layers(null, {
     'Country names': state.countryLabels,
@@ -329,7 +340,7 @@
     if (state.marker) map.removeLayer(state.marker);
     state.marker = null;
     clearHighlight();
-    map.setView([20, 0], initialZoom);
+    resetWorldView();
     history.replaceState(null, '', location.pathname);
     setStatus('Map reset');
   });

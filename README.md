@@ -9,9 +9,9 @@ A static, offline-capable full-world map with local country, city, state and dis
 - Ranking: exact/prefix matches first, then country → city → admin1 → admin2, then population.
 - Duplicate names are listed separately with their country (e.g. Georgia,Springfield).
 - Selecting a result drops a pin, flies to it, opens a rich popup (flag, hierarchy, coordinates, population) and lazy-loads/highlights a boundary where available.
-- Country names drawn on the map and gold-highlighted capitals (235 capitals resolved from local GeoNames city data); both are toggleable in the layer control.
+- Country names are available via the layer control but hidden by default, keeping the default view uncluttered. Gold-highlighted capitals (235 resolved from local GeoNames city data) are visible by default and toggleable.
 - Country and admin1 boundaries for all countries (Natural Earth); India ADM1/ADM2 boundaries from geoBoundaries.
-- Single-world-copy map (no horizontal mirroring): `noWrap` tiles, bounds clamping and a viewport-derived minimum zoom.
+- Single-world-copy map (no horizontal mirroring): `noWrap` tiles, bounds clamping, and a viewport-derived minimum zoom that shows the entire world when zoomed out.
 - Clear/reset, locate-me, URL hash restoration (`#q=Tirupati`), dark/light theme, keyboard navigation and responsive layout.
 - Click the map to see the nearest indexed place.
 
