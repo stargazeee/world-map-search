@@ -23,6 +23,7 @@
     highlight: null,
     countryLabels: null,
     capitals: null,
+    boundaryToken: 0,
     theme: localStorage.getItem('wms-theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
   };
 
@@ -124,6 +125,7 @@
   }
 
   function clearHighlight() {
+    state.boundaryToken += 1;
     if (state.boundary) map.removeLayer(state.boundary);
     if (state.highlight) map.removeLayer(state.highlight);
     state.boundary = null;
@@ -133,10 +135,12 @@
   function drawBoundary(place) {
     clearHighlight();
     if (!place.boundary) return;
+    const token = ++state.boundaryToken;
     const file = `data/processed/boundaries/${encodeURIComponent(place.boundary)}.geojson`;
     fetch(file)
       .then((r) => { if (!r.ok) throw new Error('no boundary'); return r.json(); })
       .then((geojson) => {
+        if (token !== state.boundaryToken) return; // stale response
         const layer = L.geoJSON(geojson, {
           style: { color: '#1668c8', weight: 2, fillOpacity: 0.08 },
           filter: (feature) => {
@@ -170,9 +174,10 @@
     if (state.marker) map.removeLayer(state.marker);
     state.marker = L.marker([place.lat, place.lon]).addTo(map).bindPopup(popupHtml(place), { maxWidth: 320 });
 
-    const target = place.bbox || [place.lat, place.lon];
-    if (place.bbox) {
-      map.flyToBounds(target, { maxZoom: TYPE_ZOOM[place.type] || 10, padding: [40, 40], duration: 1 });
+    if (place.bbox && place.bbox.length === 4) {
+      // bbox is [south, west, north, east]
+      const bounds = [[place.bbox[0], place.bbox[1]], [place.bbox[2], place.bbox[3]]];
+      map.flyToBounds(bounds, { maxZoom: TYPE_ZOOM[place.type] || 10, padding: [40, 40], duration: 1 });
     } else {
       map.flyTo([place.lat, place.lon], TYPE_ZOOM[place.type] || 10, { duration: 1 });
     }
