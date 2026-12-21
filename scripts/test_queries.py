@@ -29,6 +29,17 @@ def main() -> int:
             print(f"FAIL missing {path.relative_to(ROOT)} — run python scripts/build_data.py")
             return 1
 
+    countries_path = ROOT / "data" / "processed" / "countries.json"
+    if not countries_path.exists():
+        print(f"FAIL missing {countries_path.relative_to(ROOT)} — run python scripts/build_data.py")
+        return 1
+    countries = json.loads(countries_path.read_text(encoding="utf-8"))
+    with_capitals = [c for c in countries if c.get("capital_lat") is not None and c.get("capital_lon") is not None]
+    if len(with_capitals) < 200:
+        print(f"FAIL only {len(with_capitals)} countries have capital coordinates")
+        return 1
+    print(f"ok   capitals highlighted: {len(with_capitals)}/{len(countries)} countries")
+
     places = json.loads(places_path.read_text(encoding="utf-8"))
     by_name: dict[str, list[dict]] = {}
     for place in places:

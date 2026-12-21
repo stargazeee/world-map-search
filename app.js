@@ -13,6 +13,7 @@
 
   const state = {
     places: new Map(),
+    countries: [],
     index: null,
     ready: false,
     active: -1,
@@ -20,6 +21,8 @@
     marker: null,
     boundary: null,
     highlight: null,
+    countryLabels: null,
+    capitals: null,
     theme: localStorage.getItem('wms-theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
   };
 
@@ -28,11 +31,39 @@
   }
 
   // ---- map ----------------------------------------------------------------
-  const map = L.map('map', { worldCopyJump: true }).setView([20, 0], 2);
+  // Keep exactly one world copy. The minimum zoom makes one world wide enough
+  // to cover the viewport, so noWrap does not leave blank gutters.
+  function worldMinZoom() {
+    const element = document.getElementById('map');
+    const width = element.clientWidth || window.innerWidth;
+    const height = element.clientHeight || window.innerHeight - 52;
+    return Math.max(2, Math.ceil(Math.log2(Math.max(width, height) / 256)));
+  }
+  const initialZoom = worldMinZoom();
+  const map = L.map('map', {
+    minZoom: initialZoom,
+    maxZoom: 19,
+    worldCopyJump: false,
+    maxBounds: [[-85, -180], [85, 180]],
+    maxBoundsViscosity: 1.0
+  }).setView([20, 0], initialZoom);
   L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
     attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
-    maxZoom: 19
+    maxZoom: 19,
+    noWrap: true
   }).addTo(map);
+  map.on('resize', () => {
+    const minZoom = worldMinZoom();
+    map.setMinZoom(minZoom);
+    if (map.getZoom() < minZoom) map.setZoom(minZoom);
+  });
+
+  state.countryLabels = L.layerGroup().addTo(map);
+  state.capitals = L.layerGroup().addTo(map);
+  L.control.layers(null, {
+    'Country names': state.countryLabels,
+    'Capitals': state.capitals
+  }, { collapsed: false, position: 'topright' }).addTo(map);
 
   function applyTheme(theme) {
     state.theme = theme;
@@ -41,6 +72,45 @@
   }
   applyTheme(state.theme);
   $('#menu').addEventListener('click', () => applyTheme(state.theme === 'dark' ? 'light' : 'dark'));
+
+  function addMapOverlays() {
+    state.countryLabels.clearLayers();
+    state.capitals.clearLayers();
+    for (const country of state.countries) {
+      const label = L.tooltip({
+        permanent: true,
+        direction: 'center',
+        interactive: true,
+        className: 'country-label',
+        content: escapeHtml(country.name)
+      }).setLatLng([country.lat, country.lon]);
+      label.on('click', () => {
+        const place = state.places.get(`C:${country.iso2}`);
+        if (place) selectPlace(place);
+      });
+      label.addTo(state.countryLabels);
+
+      if (country.capital_lat == null || country.capital_lon == null) continue;
+      const marker = L.circleMarker([country.capital_lat, country.capital_lon], {
+        radius: 5,
+        color: '#6b4600',
+        weight: 2,
+        fillColor: '#ffd34d',
+        fillOpacity: 1,
+        className: 'capital-marker'
+      });
+      const title = `${country.flag || '★'} ${country.capital || 'Capital'} — ${country.name}`;
+      marker.bindTooltip(escapeHtml(title), { direction: 'top', offset: [0, -6] });
+      const capitalPlace = state.places.get(country.capital_id);
+      if (capitalPlace) {
+        marker.on('click', () => selectPlace(capitalPlace));
+      } else {
+        marker.bindPopup(`<b>★ ${escapeHtml(country.flag || '')} ${escapeHtml(country.capital || 'Capital')}</b><br>
+          <span class="meta">Capital of ${escapeHtml(country.name)}</span>`);
+      }
+      marker.addTo(state.capitals);
+    }
+  }
 
   function clearHighlight() {
     if (state.boundary) map.removeLayer(state.boundary);
@@ -259,7 +329,7 @@
     if (state.marker) map.removeLayer(state.marker);
     state.marker = null;
     clearHighlight();
-    map.setView([20, 0], 2);
+    map.setView([20, 0], initialZoom);
     history.replaceState(null, '', location.pathname);
     setStatus('Map reset');
   });
@@ -319,23 +389,32 @@
   async function loadData() {
     setStatus('Loading local search data…');
     try {
-      const [placesResponse, indexResponse] = await Promise.all([
+      const [countriesResponse, placesResponse, indexResponse] = await Promise.all([
+        fetch('data/processed/countries.json'),
         fetch('data/processed/places.json'),
         fetch('data/processed/search-index.json')
       ]);
-      if (!placesResponse.ok || !indexResponse.ok) throw new Error('data files missing — run python scripts/build_data.py');
+      if (!countriesResponse.ok || !placesResponse.ok || !indexResponse.ok) {
+        throw new Error('data files missing — run python scripts/build_data.py');
+      }
+      const countries = await countriesResponse.json();
       const places = await placesResponse.json();
       const indexJson = await indexResponse.json();
       for (const place of places) state.places.set(place.id, place);
+      state.countries = countries;
       state.index = MiniSearch.loadJSON(JSON.stringify(indexJson), searchOptions);
+      addMapOverlays();
       state.ready = true;
-      setStatus(`Ready — ${places.length.toLocaleString()} places loaded`);
+      setStatus(`Ready — ${places.length.toLocaleString()} places, ${countries.length} countries loaded`);
       restoreFromHash();
       setTimeout(() => setStatus(''), 2600);
     } catch (error) {
       setStatus(`Error: ${error.message}`);
     }
   }
+
+  // Small read-only hook for automated smoke tests and debugging.
+  window.worldMapSearch = { map, state };
 
   window.addEventListener('hashchange', restoreFromHash);
   loadData();

@@ -16,6 +16,7 @@ import json
 import math
 import re
 import unicodedata
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +33,12 @@ TOKEN_RE = re.compile(r"[^\w]+", re.UNICODE)
 SKIP_ALT = {
     "geonames", "wikipedia", "www", "http", "https", "link", "email", "fax",
     "phone", "postal code", "postcode", "zip", "utc", "time zone", "timezone",
+}
+CAPITAL_ALIASES = {
+    "ulaanbaatar": "Ulan Bator",
+    "nur sultan": "Astana",
+    "el aaiun": "Laayoune",
+    "melekeok": "Ngerulmud",
 }
 
 
@@ -84,6 +91,76 @@ def country_flag(iso2: str) -> str:
     if len(iso2) != 2 or not iso2.isalpha():
         return ""
     return "".join(chr(0x1F1E6 + ord(ch.upper()) - ord("A")) for ch in iso2)
+
+
+def normalise_name(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", ascii_fold(text).lower()).strip()
+
+
+def load_city_rows() -> list[list[str]]:
+    rows: list[list[str]] = []
+    path = RAW / "cities15000.txt"
+    if not path.exists():
+        return rows
+    with path.open(encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            fields = line.rstrip("\n").split("\t")
+            if len(fields) >= 19:
+                rows.append(fields)
+    return rows
+
+
+def find_capital(
+    country_code: str,
+    capital_name: str,
+    cities_by_country: dict[str, list[list[str]]],
+    alt_names: dict[str, list[str]],
+) -> dict[str, Any] | None:
+    candidates = cities_by_country.get(country_code, [])
+    if not candidates or not capital_name:
+        return None
+    key = normalise_name(capital_name)
+    key = CAPITAL_ALIASES.get(key, capital_name)
+    key = normalise_name(key)
+
+    def to_city(fields: list[str]) -> dict[str, Any]:
+        return {
+            "id": fields[0],
+            "name": fields[1],
+            "lat": float(fields[4]),
+            "lon": float(fields[5]),
+            "population": int(fields[14]) if fields[14].isdigit() else 0,
+        }
+
+    for fields in candidates:
+        if key in {normalise_name(alt) for alt in alt_names.get(fields[0], [])}:
+            return to_city(fields)
+    exact = [f for f in candidates if normalise_name(f[1]) == key]
+    if exact:
+        return to_city(max(exact, key=lambda f: int(f[14]) if f[14].isdigit() else 0))
+    partial = [
+        f for f in candidates
+        if normalise_name(f[1]) and (
+            key in normalise_name(f[1]) or normalise_name(f[1]) in key
+        )
+    ]
+    if partial:
+        return to_city(max(partial, key=lambda f: int(f[14]) if f[14].isdigit() else 0))
+    # Final fallback for spelling variants (e.g. Ulaanbaatar / Ulan Bator).
+    best_fields = None
+    best_score = 0.0
+    for fields in candidates:
+        choices = [normalise_name(fields[1])]
+        choices.extend(normalise_name(alt) for alt in alt_names.get(fields[0], []))
+        score = max((SequenceMatcher(None, key, choice).ratio()
+                     for choice in choices if choice), default=0.0)
+        if score > best_score:
+            best_score, best_fields = score, fields
+    if best_fields and best_score >= 0.74:
+        return to_city(best_fields)
+    return None
 
 
 def load_country_info() -> dict[str, dict[str, Any]]:
@@ -224,8 +301,14 @@ def main() -> None:
     admin1_codes, admin2_codes = load_admin_codes()
     countries_raw = read_json(RAW / "ne_50m_admin_0_countries.geojson")
     admin1_raw = read_json(RAW / "ne_10m_admin_1_states_provinces.geojson")
+    city_rows = load_city_rows()
+    cities_by_country: dict[str, list[list[str]]] = {}
+    for row in city_rows:
+        cities_by_country.setdefault(row[8], []).append(row)
 
     countries: list[dict[str, Any]] = []
+    capital_matches = 0
+    unmatched_capitals: list[str] = []
     places: list[dict[str, Any]] = []
     country_boundaries: dict[str, dict[str, Any]] = {}
     admin1_boundaries: dict[str, dict[str, Any]] = {}
@@ -249,11 +332,20 @@ def main() -> None:
         lat, lon = centroid_of(geom, (props.get("LABEL_Y"), props.get("LABEL_X")))
         alt = sorted({value for key, value in props.items()
                       if key.startswith("NAME_") and isinstance(value, str) and value and value != name})
+        capital = meta.get("capital") or ""
+        capital_city = find_capital(iso2, capital, cities_by_country, alt_names)
+        if capital_city:
+            capital_matches += 1
+        elif capital:
+            unmatched_capitals.append(f"{name}: {capital}")
         country = {
             "name": name,
             "iso2": iso2,
             "iso3": iso3,
-            "capital": meta.get("capital") or "",
+            "capital": capital,
+            "capital_lat": capital_city["lat"] if capital_city else None,
+            "capital_lon": capital_city["lon"] if capital_city else None,
+            "capital_id": f"P:{capital_city['id']}" if capital_city else None,
             "continent": meta.get("continent") or props.get("CONTINENT") or "",
             "population": meta.get("population") or props.get("POP_EST") or 0,
             "area": meta.get("area") or 0,
@@ -486,6 +578,9 @@ def main() -> None:
     gzipped = gzip.compress(payload, 9)
 
     print("\nBuild complete")
+    print(f"capitals matched to cities: {capital_matches}/{sum(1 for c in countries if c['capital'])}")
+    if unmatched_capitals:
+        print(f"capitals without city coordinates: {len(unmatched_capitals)} (e.g. {', '.join(unmatched_capitals[:5])})")
     print(f"countries.json: {size_countries / 1024:.1f} KiB, {len(countries)} countries")
     print(f"places.json:    {size_places / 1024:.1f} KiB, {len(places)} places")
     print(f"search-index:   {size_index / 1024 / 1024:.2f} MiB raw, {len(gzipped) / 1024 / 1024:.2f} MiB gzipped, {len(index):,} terms")
